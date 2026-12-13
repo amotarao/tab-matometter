@@ -1,100 +1,97 @@
 /**
+ * 並べ替えの単位となる、連続したタブの区間
+ */
+type Segment = {
+  /** 区間の先頭タブのインデックス */
+  startIndex: number;
+  tabs: chrome.tabs.Tab[];
+};
+
+/**
  * タブを並べ替え
  */
 const main: Parameters<typeof chrome.action.onClicked.addListener>[0] = async () => {
-  const tabs = await getAllTabs();
-  const groups = separateTabsByGroup(tabs);
-  for (const group of groups) {
-    await sortTabs(group);
+  const tabs = await chrome.tabs.query({ currentWindow: true });
+  tabs.sort((a, b) => a.index - b.index);
+
+  const segments = splitIntoSegments(tabs);
+  // 区間ごとにタブ数は変わらないため、各区間の startIndex は並べ替え後も有効
+  for (const segment of segments) {
+    await sortSegment(segment);
   }
 };
 
 /**
- * 現在のウィンドウのすべてのタブを取得
+ * タブを「ピン留め / 同じグループ / グループ外」が連続する区間に分割
+ *
+ * グループ外のタブはグループの間に散らばっていることがあるため、
+ * 連続している範囲ごとに別の区間として扱い、既存のタブグループを壊さないようにする
  */
-const getAllTabs = async (): Promise<chrome.tabs.Tab[]> => {
-  const options: chrome.tabs.QueryInfo = {
-    currentWindow: true,
-  };
-  const tabs = await chrome.tabs.query(options);
-  return tabs;
+const splitIntoSegments = (tabs: chrome.tabs.Tab[]): Segment[] => {
+  const segments: Segment[] = [];
+  let currentKey: string | null = null;
+
+  for (const tab of tabs) {
+    const key = tab.pinned ? "pinned" : `group:${tab.groupId}`;
+    if (key !== currentKey || segments.length === 0) {
+      segments.push({ startIndex: tab.index, tabs: [] });
+      currentKey = key;
+    }
+    segments[segments.length - 1].tabs.push(tab);
+  }
+
+  return segments;
 };
 
 /**
- * グループIDごとにタブを分類
+ * タブをまとめるためのキーを取得
+ *
+ * - 通常の URL はオリジン
+ * - `chrome://` や `file://` などオリジンが "null" になる URL は「スキーム + ホスト」
+ * - URL が取得できない・解釈できない場合は空文字
  */
-const separateTabsByGroup = (
-  tabs: chrome.tabs.Tab[],
-): { groupId: number; tabs: chrome.tabs.Tab[] }[] => {
-  const groupIdsSet = new Set<number>();
-  tabs.forEach((tab) => {
-    groupIdsSet.add(tab.groupId);
-  });
-  const groupIds = Array.from(groupIdsSet);
-
-  const groups = groupIds.map((groupId) => {
-    return {
-      groupId,
-      tabs: tabs.filter((tab) => tab.groupId === groupId),
-    };
-  });
-  return groups;
+const getTabKey = (tab: chrome.tabs.Tab): string => {
+  const url = tab.url || tab.pendingUrl || "";
+  try {
+    const { origin, protocol, host } = new URL(url);
+    if (origin !== "null") {
+      return origin;
+    }
+    return `${protocol}//${host}`;
+  } catch {
+    return "";
+  }
 };
 
 /**
- * 指定したタブの現在のインデックスを取得
+ * 区間内のタブを、キーの初出順にまとめて並べ替え
  */
-const getTabIndex = async (tabId: number): Promise<number> => {
-  const options = {
-    currentWindow: true,
-  };
-  const tabs = await chrome.tabs.query(options);
-  return tabs.findIndex((tab) => tab.id === tabId);
-};
+const sortSegment = async (segment: Segment): Promise<void> => {
+  if (segment.tabs.length < 2) {
+    return;
+  }
 
-/**
- * グループごとにタブの並べ替え
- */
-const sortTabs = async (group: { groupId: number; tabs: chrome.tabs.Tab[] }): Promise<void> => {
-  const originsSet = new Set<string>();
-  let offset = Infinity;
-
-  const tabs = await Promise.all(
-    group.tabs.map(async (tab) => {
-      const url = tab.url || "";
-      const origin = new URL(url).origin;
-      originsSet.add(origin);
-
-      const index = await getTabIndex(tab.id!);
-
-      offset = Math.min(index, offset);
-
-      return {
-        url,
-        origin,
-        tabId: tab.id!,
-        index: index,
-        newIndex: -1,
-      };
-    }),
-  );
-
-  const origins = Array.from(originsSet);
-
-  tabs.sort((tabA, tabB) => {
-    const indexA = origins.indexOf(tabA.origin);
-    const indexB = origins.indexOf(tabB.origin);
-    return indexA - indexB;
-  });
-  tabs.forEach((tab, i) => {
-    tab.newIndex = i + offset;
+  const keyOrder = new Map<string, number>();
+  const items = segment.tabs.map((tab) => {
+    const key = getTabKey(tab);
+    if (!keyOrder.has(key)) {
+      keyOrder.set(key, keyOrder.size);
+    }
+    return { tab, order: keyOrder.get(key)! };
   });
 
-  await Promise.all(
-    tabs.map(async (tab) => {
-      await chrome.tabs.move(tab.tabId, { index: tab.newIndex });
-    }),
-  );
+  // Array.prototype.sort は安定ソートなので、同じキー内の順序は保たれる
+  const sorted = [...items].sort((a, b) => a.order - b.order);
+
+  const isUnchanged = sorted.every((item, i) => item === items[i]);
+  if (isUnchanged) {
+    return;
+  }
+
+  const tabIds = sorted.map(({ tab }) => tab.id).filter((id): id is number => id !== undefined);
+
+  // 配列で 1 回だけ move すると、指定した順序で startIndex から連続して並ぶ
+  await chrome.tabs.move(tabIds, { index: segment.startIndex });
 };
 
 chrome.action.onClicked.addListener(main);
